@@ -14,8 +14,9 @@ This driver exposes what the hardware actually does. Testing proved that
 SystemMode accepts Auto, Dry, and Fan Only writes even though the Thermostat
 FeatureMap advertises cooling only.
 
-Hardware testing verified every behavior documented in this file. For the
-evidence, the wrong turns, and the platform lessons, see
+Hardware testing verified the appliance behavior described below. The 1.6.1
+recovery guard has local regression coverage and still needs on-hub validation.
+For the evidence, the wrong turns, and the platform lessons, see
 [LEARNINGS.md](LEARNINGS.md).
 
 ---
@@ -42,7 +43,10 @@ adding capabilities the hardware doesn't have.
 ## Requirements
 
 - A Midea room air conditioner, or a Midea-manufactured unit, with Matter support
-- A Hubitat hub running platform 2.3.8 or later, with Matter enabled
+- A Hubitat hub running platform 2.3.9 or later, with Matter enabled
+
+The driver uses `matter.cleanSubscribe()`, added in the 2.3.9 series; see
+[Hubitat's discussion of the new Matter methods](https://community.hubitat.com/t/how-to-use-the-new-matter-methods-in-2-3-9-getmatterendpoint-and-cleansublsribe/144680).
 
 Many brands are Midea-built. If your unit enumerates the Thermostat `0x0201`
 and Fan Control `0x0202` clusters, it's worth trying. Run `diagnose` and
@@ -56,7 +60,7 @@ compare the output against
 ### Install the driver
 
 1. Select **Drivers Code > New Driver**, paste in
-   `drivers/midea-matter-ac.groovy`, and click **Save**. This is the only file
+   [Midea_Matter_AC.groovy](Midea_Matter_AC.groovy), and click **Save**. This is the only file
    you need. The optional child devices use Hubitat's built-in component
    drivers.
 2. Open the AC device, set **Type** to Midea Matter AC, and click **Save
@@ -141,6 +145,7 @@ Auto, so an Auto switch would visibly flip itself off.
 | `thermostatOperatingState` | `idle`, `cooling`, `fan only` |
 | `coolingSetpoint`, `temperature` | The hub's temperature scale |
 | `speed`, `supportedFanSpeeds` | From the unit's `FanModeSequence` |
+| `networkStatus` | `online`, `offline` — synthetic, derived from Matter traffic recency. See [Using this in Rule Machine](#using-this-in-rule-machine) |
 
 | Command | Notes |
 |---|---|
@@ -160,6 +165,19 @@ Auto, so an Auto switch would visibly flip itself off.
 | Probe optional running-state attributes | Off | Runs a one-shot probe for native compressor state |
 | Reverse setpoint byte order | Off | Escape hatch. Leave it off |
 | Debug and description logging | On | Debug logging auto-disables after 30 min |
+
+### Using this in Rule Machine
+
+Hubitat's own "Network Status" field on the device page is rendered by the
+hub's Matter subsystem, not by this driver, so it can't be selected in Rule
+Machine. `networkStatus` is a driver-published stand-in: it goes `online` the
+instant any Matter message is parsed, and a background check declares
+`offline` once traffic goes quiet for roughly 2.5x the refresh interval (see
+the Attributes table above).
+
+To gate a rule on it: **Required Expression** (or any condition list) → add
+condition → **Custom Attribute** → select this device → attribute
+`networkStatus` → operator `=` → value `online`.
 
 ---
 
@@ -235,9 +253,31 @@ status, the last rejected write or command, and the hub platform version.
 | No logging at all | `diagnose` still prints. `parse variant seen: NONE` means no report has ever arrived, so re-pair the device or click **Configure** |
 | The setpoint is ignored | Check the `he wattrs` line. The payload must be big-endian, because the hub byte-swaps it |
 | The setpoint lands elsewhere | Match **Setpoint resolution** to your unit, and watch for the "no coarser than" line |
-| Values are stale | `state.lastReportAt` should advance between polls. If it doesn't, the subscription died, so click **Configure** |
+| Values are stale | `state.lastReportAt` should advance between polls. If it doesn't, the subscription died, so click **Configure**. The `networkStatus` attribute automates this same check for use in rules — see [Using this in Rule Machine](#using-this-in-rule-machine) |
 | Mode or speed does nothing | Look for `write REJECTED` or `command REJECTED` warnings |
 | A child is missing from an app | Migration recreates children, so re-select them in the app |
+
+Starting in **1.6.1**, repeated automatic `initialize()` calls share a
+60-second cooldown for subscription setup and its full read. A burst schedules
+one trailing attempt at the original cooldown deadline; it does not continually
+postpone recovery. Local setup and periodic schedules restore immediately,
+including after a reboot. **Configure** and **Save Preferences** apply
+immediately and cancel a pending recovery attempt. Only Configure resets the
+optional-attribute discovery flag. Diagnose includes the last attempt and any
+deferred deadline. Normal refreshes and user commands keep their existing timing.
+
+This limits a possible Matter error/reinitialization loop; it does not establish
+that such a loop caused a hub outage. Keep the optional running-state probe off
+on the tested Midea, which supports none of those optional attributes.
+
+### Local regression checks
+
+From this repository, run `groovy tests/MatterInitializationTest.groovy`.
+The harness loads the full driver with stubbed Hubitat APIs and checks burst
+coalescing, recovery deadlines, explicit configuration, saved preferences,
+reboot scheduling, clock rollback, and one-shot discovery. It does not simulate
+the Hubitat sandbox, scheduler, Matter stack, or appliance; saving the driver
+and checking it on the hub remain necessary.
 
 ---
 

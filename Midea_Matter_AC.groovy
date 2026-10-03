@@ -15,7 +15,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * Requires Hubitat platform 2.3.7 or later (Matter cleanSubscribe and the
+ * Requires Hubitat platform 2.3.9 or later (Matter cleanSubscribe and the
  * Map-form parse). Developed and hardware-verified on 2.4.x-era firmware.
  *
  * Purpose
@@ -159,6 +159,23 @@
  *
  * Changelog
  * ---------
+ * 1.6.1
+ *   - Coalesce repeated automatic Matter initialization into at most one
+ *     subscription/read attempt per minute. Local setup and schedules still
+ *     restore immediately; Configure and saved preferences apply immediately.
+ *     Optional discovery remains one-shot across automatic initialization.
+ *   - Corrected the documented minimum platform to 2.3.9 (cleanSubscribe).
+ *
+ * 1.6.0
+ *   - New networkStatus attribute (online/offline), synthetic and derived
+ *     from Matter traffic recency. Hubitat's own "Network Status" for Matter
+ *     devices lives in the platform, not in anything a driver can read, so
+ *     this exists to give Rule Machine something real to key a Required
+ *     Expression off. Goes online the instant any Matter message is parsed;
+ *     a 5-minute background check declares offline once lastReportAt goes
+ *     stale beyond ~2.5x the refresh interval (20h fallback if periodic
+ *     refresh is disabled).
+ *
  * 1.5.0
  *   - FIX: pending-setpoint bookkeeping. A rejected setpoint write now clears
  *     the pending entry; entries older than 10s are discarded; and a report
@@ -519,6 +536,12 @@ metadata {
         // Clean custom mode surface: only modes verified on this Midea.
         attribute "thermostatMode", "enum", ["off", "auto", "cool", "fan", "dry"]
 
+        // Synthetic, not read from the device: Hubitat's own Matter "Network
+        // Status" lives in the platform and is not driver-accessible. Derived
+        // instead from Matter traffic recency (see state.lastReportAtMillis)
+        // so Rule Machine has something real to key a Required Expression on.
+        attribute "networkStatus", "enum", ["online", "offline"]
+
         // No standalone cool()/dry()/fanOnly() commands. setThermostatMode
         // covers every supported mode symmetrically.
         command "setThermostatMode", [[
@@ -627,7 +650,8 @@ metadata {
 
 /* ---------------- Matter constants ---------------- */
 
-@Field static final String DRIVER_VERSION = "1.5.0"
+@Field static final String DRIVER_VERSION = "1.6.1"
+@Field static final Long MATTER_INITIALIZE_COOLDOWN_MS = 60000L
 
 @Field static final Integer CLUSTER_ON_OFF      = 0x0006
 @Field static final Integer CLUSTER_THERMOSTAT   = 0x0201
@@ -709,7 +733,7 @@ void installed() {
     logInfo("installed()")
     materializePreferenceDefaults()
     scheduleLogsOff()
-    initialize()
+    initializeDevice(true)
 }
 
 private void scheduleLogsOff() {
@@ -729,7 +753,7 @@ void updated() {
     scheduleLogsOff()
     cleanLegacyStates()
 
-    initialize()
+    initializeDevice(true)
 }
 
 private void clearStaleNativeStateIfProbeDisabled() {
@@ -815,12 +839,14 @@ private void materializePreferenceDefaults() {
 }
 
 void initialize() {
+    initializeDevice(false)
+}
+
+private void initializeDevice(Boolean forceMatterInitialization) {
     logDebug("initialize()")
 
-    // Called here rather than only from installed()/updated(), because the
-    // Configure button routes straight to initialize(). Wiring it to updated()
-    // alone meant a user who only ever pressed Configure kept null settings,
-    // which is exactly what the 1.0.4 diagnose output showed.
+    // Restore local setup and schedules even when network recovery must wait.
+    // The last-attempt timestamp survives a hub reboot, but its jobs may not.
     materializePreferenceDefaults()
     clearStaleNativeStateIfProbeDisabled()
 
@@ -836,9 +862,50 @@ void initialize() {
         state.fanModeSequence != null ? (state.fanModeSequence as Integer) : null
     )
 
-    subscribeToAttributes()
     scheduleRefresh()
+    scheduleNetworkStatusCheck()
+    initializeMatter(forceMatterInitialization)
+}
+
+private void initializeMatter(Boolean force) {
+    Long currentTime = now()
+    Long lastAttempt = state.lastMatterInitializeAt as Long
+    Long elapsed = (lastAttempt != null) ? currentTime - lastAttempt : null
+
+    // Matter protocol errors can make the platform call initialize() again.
+    // Repeated calls share one deadline, so a burst cannot create a request
+    // storm or push the trailing attempt into the future indefinitely.
+    // A backwards clock adjustment starts a fresh cooldown instead of waiting
+    // until the old wall-clock timestamp is reached again.
+    if (!force && elapsed != null && elapsed >= 0L && elapsed < MATTER_INITIALIZE_COOLDOWN_MS) {
+        Long remaining = MATTER_INITIALIZE_COOLDOWN_MS - elapsed
+        Integer delaySeconds = ((remaining + 999L).intdiv(1000L)) as Integer
+        Long dueAt = lastAttempt + MATTER_INITIALIZE_COOLDOWN_MS
+        if (state.matterInitializeDeferredUntil != dueAt) {
+            logDebug("automatic Matter initialization deferred for ${delaySeconds}s")
+        }
+        state.matterInitializeDeferredUntil = dueAt
+        runIn(delaySeconds, "retryMatterInitialization", [overwrite: true])
+        return
+    }
+
+    unschedule("retryMatterInitialization")
+    state.remove("matterInitializeDeferredUntil")
+    // Record BEFORE sending: a rejected subscription/read must not escape the
+    // cooldown. singleThreaded serializes subsequent platform callbacks.
+    state.lastMatterInitializeAt = currentTime
+    subscribeToAttributes()
     refresh()
+}
+
+void retryMatterInitialization() {
+    // A one-shot trailing attempt, not a self-perpetuating retry loop.
+    // A callback already queued before Configure/Save Preferences cancelled
+    // it must not create a second recovery after that explicit initialization.
+    if (state.matterInitializeDeferredUntil == null) {
+        return
+    }
+    initializeMatter(false)
 }
 
 void configure() {
@@ -860,7 +927,7 @@ void configure() {
     // triggered by a device error, so it is the safe place to re-probe.
     resetNativeDiscovery()
 
-    initialize()
+    initializeDevice(true)
 }
 
 private void resetNativeDiscovery() {
@@ -920,6 +987,56 @@ void scheduledRefresh() {
     } catch (Exception e) {
         log.warn "${device.displayName}: periodic refresh failed: ${e.message}"
     }
+}
+
+private void scheduleNetworkStatusCheck() {
+    unschedule("checkNetworkStatus")
+    runIn(300, "checkNetworkStatus", [overwrite: true])
+}
+
+void checkNetworkStatus() {
+    // Reschedule first, matching scheduledRefresh(): nothing below should be
+    // able to silently kill this safety net.
+    scheduleNetworkStatusCheck()
+
+    Long lastMillis = state.lastReportAtMillis as Long
+    if (lastMillis == null) {
+        // No Matter message has ever been parsed yet; leave networkStatus
+        // unpublished rather than guessing.
+        return
+    }
+
+    Long ageMinutes = (now() - lastMillis).intdiv(60000)
+
+    if (ageMinutes > networkStatusTimeoutMinutes()) {
+        publishNetworkStatus("offline")
+    }
+}
+
+private Integer networkStatusTimeoutMinutes() {
+    Integer minutes
+    try {
+        minutes = ((refreshInterval ?: "30") as String).toInteger()
+    } catch (Exception ignored) {
+        minutes = 30
+    }
+
+    if (minutes <= 0) {
+        // Periodic refresh is disabled, so the only liveness signal left is
+        // the Matter subscription itself. subscribeToAttributes() sets a max
+        // interval of 0xFFFF seconds (~18h12m), which a live subscription is
+        // required to keep up with on its own even absent changes. 20h adds
+        // headroom beyond that.
+        return 20 * 60
+    }
+
+    // Tolerate ~2 missed refresh cycles before declaring offline, so one
+    // dropped response does not cause a false trip.
+    return Math.max(15, (minutes * 5).intdiv(2))
+}
+
+private void publishNetworkStatus(String value) {
+    sendDescribedEvent("networkStatus", value, "${device.displayName} network status is ${value}")
 }
 
 void logsOff() {
@@ -1387,6 +1504,8 @@ private void processMatterMessage(Map msg) {
     // Staleness diagnostic: if this stops advancing, the subscription has
     // silently died and only the periodic refresh is keeping things current.
     state.lastReportAt = new Date().format("yyyy-MM-dd HH:mm:ss", location.timeZone)
+    state.lastReportAtMillis = now()
+    publishNetworkStatus("online")
 
     Object value = msg.value
 
@@ -2441,6 +2560,8 @@ void diagnose() {
     log.warn "newParse data value: ${getDataValue('newParse')}"
     log.warn "parse variant seen: ${state.parseVariant ?: 'NONE - no Matter report has ever been parsed'}"
     log.warn "last report at: ${state.lastReportAt ?: 'NEVER'}"
+    log.warn "Matter initialization: last attempt millis=${state.lastMatterInitializeAt ?: 'NEVER'}, " +
+             "deferred until millis=${state.matterInitializeDeferredUntil ?: 'none'}"
     log.warn "current states: switch=${device.currentValue('switch')}, " +
              "thermostatMode=${device.currentValue('thermostatMode')}, " +
              "temperature=${device.currentValue('temperature')}, " +
